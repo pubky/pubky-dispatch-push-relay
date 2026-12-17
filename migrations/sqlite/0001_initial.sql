@@ -20,8 +20,12 @@ CREATE TABLE IF NOT EXISTS webhook_nonces (
     nonce           BLOB PRIMARY KEY NOT NULL CHECK (length(nonce) = 16),
     expires_at_ms   INTEGER NOT NULL,
     boot_id         BLOB NOT NULL CHECK (length(boot_id) = 16),
-    mono_expires_ms INTEGER NOT NULL
+    mono_expires_ms INTEGER NOT NULL,
+    handle_hash     BLOB NOT NULL CHECK (length(handle_hash) = 16)
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_webhook_nonces_expires_at
     ON webhook_nonces (expires_at_ms);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_nonces_handle_hash
+    ON webhook_nonces (handle_hash);

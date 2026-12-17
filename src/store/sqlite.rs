@@ -24,18 +24,11 @@ struct SqlMigration {
     sql: &'static str,
 }
 
-const SQLITE_MIGRATIONS: &[SqlMigration] = &[
-    SqlMigration {
-        version: 1,
-        description: "initial",
-        sql: include_str!("../../migrations/sqlite/0001_initial.sql"),
-    },
-    SqlMigration {
-        version: 2,
-        description: "replay_handle_hash",
-        sql: include_str!("../../migrations/sqlite/0002_replay_handle_hash.sql"),
-    },
-];
+const SQLITE_MIGRATIONS: &[SqlMigration] = &[SqlMigration {
+    version: 1,
+    description: "initial",
+    sql: include_str!("../../migrations/sqlite/0001_initial.sql"),
+}];
 
 const SCHEMA_MIGRATIONS_TABLE_SQL: &str = r"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -1089,13 +1082,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(
-            versions,
-            vec![
-                (1, "initial".to_owned()),
-                (2, "replay_handle_hash".to_owned())
-            ]
-        );
+        assert_eq!(versions, vec![(1, "initial".to_owned())]);
 
         // Re-opening is idempotent.
         let store2 = SqliteStore::open(path_str).await.unwrap();

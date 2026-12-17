@@ -54,18 +54,11 @@ struct SqlMigration {
     sql: &'static str,
 }
 
-const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
-    SqlMigration {
-        version: 1,
-        description: "initial",
-        sql: include_str!("../../migrations/postgres/0001_initial.sql"),
-    },
-    SqlMigration {
-        version: 2,
-        description: "replay_handle_hash",
-        sql: include_str!("../../migrations/postgres/0002_replay_handle_hash.sql"),
-    },
-];
+const POSTGRES_MIGRATIONS: &[SqlMigration] = &[SqlMigration {
+    version: 1,
+    description: "initial",
+    sql: include_str!("../../migrations/postgres/0001_initial.sql"),
+}];
 
 const PG_SCHEMA_MIGRATIONS_TABLE_SQL: &str = r"
 CREATE TABLE IF NOT EXISTS schema_migrations (

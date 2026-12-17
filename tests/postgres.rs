@@ -634,13 +634,10 @@ async fn postgres_versioned_migrations_are_recorded_idempotent_and_checksum_veri
     .fetch_all(&schema.pool)
     .await
     .unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].0, 1);
     assert_eq!(rows[0].1, "initial");
     assert_eq!(rows[0].2.len(), 64);
-    assert_eq!(rows[1].0, 2);
-    assert_eq!(rows[1].1, "replay_handle_hash");
-    assert_eq!(rows[1].2.len(), 64);
 
     // Second startup is idempotent.
     let _store2 = PostgresStore::from_pool(schema.pool.clone()).await.unwrap();
