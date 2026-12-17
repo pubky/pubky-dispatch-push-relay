@@ -364,13 +364,12 @@ async fn handle_register(
     req: Request,
 ) -> Result<(StatusCode, Json<RegisterResponse>), ApiError> {
     let wall_now_ms = state.clock.now_ms();
-    let mono_now_ms = state.clock.monotonic_ms();
 
     // 0. Check global registration rate limit (read-only) BEFORE creating any per-IP or
     //    per-key buckets so distributed floods cannot grow rate-limit state unboundedly.
     match state
         .register_global_limiter
-        .is_limited("register", mono_now_ms)
+        .is_limited("register", state.clock.monotonic_ms())
         .await
     {
         Ok(None) => {}
@@ -406,7 +405,7 @@ async fn handle_register(
     let ip_key = state.ip_hasher.bucket_key(client_ip);
     match state
         .register_ip_limiter
-        .check_and_record(&ip_key, mono_now_ms)
+        .check_and_record(&ip_key, state.clock.monotonic_ms())
         .await
     {
         Ok(Ok(())) => {}
@@ -488,7 +487,7 @@ async fn handle_register(
     let key_bucket = b64_encode(&push_key);
     match state
         .register_key_limiter
-        .check_and_record(&key_bucket, mono_now_ms)
+        .check_and_record(&key_bucket, state.clock.monotonic_ms())
         .await
     {
         Ok(Ok(())) => {}
@@ -513,7 +512,7 @@ async fn handle_register(
     // 3. Global registration rate limit.
     match state
         .register_global_limiter
-        .check_and_record("register", mono_now_ms)
+        .check_and_record("register", state.clock.monotonic_ms())
         .await
     {
         Ok(Ok(())) => {}
@@ -659,7 +658,6 @@ async fn handle_hook(
     };
 
     let wall_now_ms = state.clock.now_ms();
-    let mono_now_ms = state.clock.monotonic_ms();
 
     // Rule 2 (Wire Format §8.3): handle must be known and not expired (else 404).
     // Handles containing NUL bytes cannot exist in storage (and PostgreSQL rejects NUL in TEXT).
@@ -726,7 +724,12 @@ async fn handle_hook(
     // the minute resets, while the per-handle active-nonce cap isolates shared replay storage.
     match state
         .replay
-        .check_and_record(&webhook.handle, nonce, wall_now_ms, mono_now_ms)
+        .check_and_record(
+            &webhook.handle,
+            nonce,
+            wall_now_ms,
+            state.clock.monotonic_ms(),
+        )
         .await
     {
         Ok(true) => {}
@@ -758,7 +761,7 @@ async fn handle_hook(
     // Rule 6 (Wire Format §8.3): per-handle per-minute rate limit (else 429).
     match state
         .rate_limiter
-        .check_and_record(&webhook.handle, mono_now_ms)
+        .check_and_record(&webhook.handle, state.clock.monotonic_ms())
         .await
     {
         Ok(Ok(())) => {}

@@ -115,10 +115,14 @@ impl RateLimiter {
         let state = self.state.lock();
         let bucket = state.buckets.get(handle)?;
         let window_ms = self.window_ms;
+        let effective_now = bucket
+            .back()
+            .copied()
+            .map_or(now_ms, |last| now_ms.max(last));
         let mut active_count = 0usize;
         let mut oldest: Option<u64> = None;
         for &ts in bucket {
-            if now_ms.saturating_sub(ts) < window_ms {
+            if effective_now.saturating_sub(ts) < window_ms {
                 active_count += 1;
                 if oldest.is_none() {
                     oldest = Some(ts);
@@ -126,8 +130,10 @@ impl RateLimiter {
             }
         }
         if active_count >= self.max_per_window {
-            let oldest_ms = oldest.unwrap_or(now_ms);
-            let wait_ms = oldest_ms.saturating_add(window_ms).saturating_sub(now_ms);
+            let oldest_ms = oldest.unwrap_or(effective_now);
+            let wait_ms = oldest_ms
+                .saturating_add(window_ms)
+                .saturating_sub(effective_now);
             Some(wait_ms.div_ceil(1_000).max(1))
         } else {
             None
@@ -156,8 +162,12 @@ impl RateLimiter {
         }
 
         let bucket = state.buckets.entry(handle.to_owned()).or_default();
+        let effective_now = bucket
+            .back()
+            .copied()
+            .map_or(now_ms, |last| now_ms.max(last));
         while let Some(&ts) = bucket.front() {
-            if now_ms.saturating_sub(ts) >= window_ms {
+            if effective_now.saturating_sub(ts) >= window_ms {
                 bucket.pop_front();
             } else {
                 break;
@@ -165,13 +175,15 @@ impl RateLimiter {
         }
 
         if bucket.len() >= self.max_per_window {
-            let oldest = bucket.front().copied().unwrap_or(now_ms);
-            let wait_ms = oldest.saturating_add(window_ms).saturating_sub(now_ms);
+            let oldest = bucket.front().copied().unwrap_or(effective_now);
+            let wait_ms = oldest
+                .saturating_add(window_ms)
+                .saturating_sub(effective_now);
             let retry_after_secs = wait_ms.div_ceil(1_000).max(1);
             return Err(retry_after_secs);
         }
 
-        bucket.push_back(now_ms);
+        bucket.push_back(effective_now);
         Ok(())
     }
 
@@ -269,5 +281,20 @@ mod tests {
         // Once h1 and h2 age out of the 60s window, they are pruned and h3 is accepted.
         assert!(limiter.check_and_record("h3", 70_000).is_ok());
         assert_eq!(limiter.tracked_handles(), 1);
+    }
+
+    #[test]
+    fn stale_concurrent_timestamp_does_not_overstate_retry_after_or_break_order() {
+        let single = RateLimiter::new(1, 100);
+        assert_eq!(single.check_and_record("ip", 2_000), Ok(()));
+        // A racing caller that sampled monotonic time at t=0 must never get Retry-After > 60s.
+        assert_eq!(single.check_and_record("ip", 0), Err(60));
+        assert_eq!(single.is_limited("ip", 0), Some(60));
+
+        let pair = RateLimiter::new(2, 100);
+        assert_eq!(pair.check_and_record("ip", 2_000), Ok(()));
+        assert_eq!(pair.check_and_record("ip", 1_000), Ok(()));
+        assert_eq!(pair.check_and_record("ip", 61_500), Err(1));
+        assert_eq!(pair.check_and_record("ip", 62_000), Ok(()));
     }
 }

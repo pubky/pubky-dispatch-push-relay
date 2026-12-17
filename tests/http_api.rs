@@ -6,7 +6,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
@@ -30,7 +30,7 @@ use pubky_dispatch_push_relay::http::{
 use pubky_dispatch_push_relay::metrics::{RegistrationOutcome, WebhookOutcome};
 use pubky_dispatch_push_relay::push::noop::RecordingSender;
 use pubky_dispatch_push_relay::push::{InvalidTokenClass, PushOutcome, UpstreamErrorClass};
-use pubky_dispatch_push_relay::rate_limit::RateLimiter;
+use pubky_dispatch_push_relay::rate_limit::{RateLimitError, RateLimitStore, RateLimiter};
 use pubky_dispatch_push_relay::replay::NONCE_TTL_MS;
 use pubky_dispatch_push_relay::store::sqlite::{SqliteReplayStore, SqliteStore};
 use pubky_dispatch_push_relay::store::{
@@ -1735,4 +1735,178 @@ fn cli_binary_help_hides_secret_env_values_when_set() {
             "binary --help leaked env secret {secret:?}"
         );
     }
+}
+
+type PauseGate = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+struct PausedPeekLimiter {
+    inner: Arc<dyn RateLimitStore>,
+    next_pause: Mutex<Option<PauseGate>>,
+}
+
+impl PausedPeekLimiter {
+    fn new(inner: Arc<dyn RateLimitStore>) -> Self {
+        Self {
+            inner,
+            next_pause: Mutex::new(None),
+        }
+    }
+
+    fn arm_next_peek(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.next_pause.lock().unwrap() = Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+}
+
+impl RateLimitStore for PausedPeekLimiter {
+    fn is_limited<'a>(
+        &'a self,
+        key: &'a str,
+        now_ms: u64,
+    ) -> BoxFuture<'a, Result<Option<u64>, RateLimitError>> {
+        Box::pin(async move {
+            let gate = self.next_pause.lock().unwrap().take();
+            let result = self.inner.is_limited(key, now_ms).await;
+            if let Some((entered_tx, release_rx)) = gate {
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+            }
+            result
+        })
+    }
+
+    fn check_and_record<'a>(
+        &'a self,
+        key: &'a str,
+        now_ms: u64,
+    ) -> BoxFuture<'a, Result<Result<(), u64>, RateLimitError>> {
+        self.inner.check_and_record(key, now_ms)
+    }
+
+    fn remove_key<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), RateLimitError>> {
+        self.inner.remove_key(key)
+    }
+
+    fn prune_expired<'a>(&'a self, now_ms: u64) -> BoxFuture<'a, Result<usize, RateLimitError>> {
+        self.inner.prune_expired(now_ms)
+    }
+}
+
+#[tokio::test]
+async fn overlapping_registrations_use_fresh_monotonic_time_for_ip_retry_after() {
+    let mut settings = RelaySettings::new(TEST_ORIGIN).unwrap();
+    settings.register_ip_rate_limit_per_minute = 1;
+    settings.register_key_rate_limit_per_minute = 20;
+    settings.register_rate_limit_per_minute = 20;
+
+    let store = Arc::new(SqliteStore::in_memory().await.unwrap());
+    let replay = Arc::new(
+        SqliteReplayStore::with_limits(
+            store.pool().clone(),
+            NONCE_TTL_MS,
+            settings.nonce_cache_max_entries,
+            settings.max_nonces_per_handle,
+        )
+        .await
+        .unwrap(),
+    );
+    let clock = Arc::new(FixedClock::new(BASE_TIME_MS));
+    let mut limiters = RelayState::in_memory_limiters(&settings);
+    let paused_global = Arc::new(PausedPeekLimiter::new(limiters.register_global));
+    limiters.register_global = paused_global.clone();
+
+    let state = RelayState::with_backends(
+        store,
+        Arc::new(RecordingSender::new()),
+        clock.clone(),
+        replay,
+        limiters,
+        settings,
+    )
+    .unwrap();
+    let app = router(state);
+
+    let send_reg = |app: Router, ip: IpAddr, token: &'static str, seed: u8| async move {
+        let key = key_from_seed(seed);
+        let payload = json!({
+            "platform": "fcm",
+            "device_token": token,
+            "push_key": b64_encode(&key.verifying_key().to_bytes()),
+        });
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/v1/register")
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(ip, 44321)));
+        let response = app.oneshot(req).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, headers, body)
+    };
+
+    // Case 1: pause first request after global peek, advance 2s, let second request consume
+    // the 1/min IP slot, then unblock first request. Retry-After must be 60s (never 62s).
+    let ip1 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77));
+    let (entered_rx, release_tx) = paused_global.arm_next_peek();
+    let first = tokio::spawn(send_reg(app.clone(), ip1, "overlap-tok-1", 141));
+    entered_rx.await.unwrap();
+
+    clock.advance_ms(2_000);
+    let (s2, _, _) = send_reg(app.clone(), ip1, "overlap-tok-2", 142).await;
+    assert_eq!(s2, StatusCode::OK);
+
+    release_tx.send(()).unwrap();
+    let (s1, h1, b1) = first.await.unwrap();
+    assert_eq!(s1, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        h1.get("retry-after").and_then(|v| v.to_str().ok()),
+        Some("60")
+    );
+    assert_eq!(b1["retry_after"], 60);
+    assert_eq!(b1["code"], "rate_limited");
+
+    // Advancing 60s from the accepted request allows retry immediately.
+    clock.advance_ms(60_000);
+    let (s3, _, _) = send_reg(app.clone(), ip1, "overlap-tok-3", 143).await;
+    assert_eq!(s3, StatusCode::OK);
+
+    // Case 2: advancing 1s more after the second request finishes before unblocking the first
+    // proves the IP limiter re-reads monotonic_ms() (yielding 59s rather than 60s).
+    let ip2 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 78));
+    let (entered_rx, release_tx) = paused_global.arm_next_peek();
+    let first = tokio::spawn(send_reg(app.clone(), ip2, "overlap-tok-4", 144));
+    entered_rx.await.unwrap();
+
+    clock.advance_ms(2_000);
+    let (s2, _, _) = send_reg(app.clone(), ip2, "overlap-tok-5", 145).await;
+    assert_eq!(s2, StatusCode::OK);
+
+    clock.advance_ms(1_000);
+    release_tx.send(()).unwrap();
+    let (s1, h1, b1) = first.await.unwrap();
+    assert_eq!(s1, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        h1.get("retry-after").and_then(|v| v.to_str().ok()),
+        Some("59")
+    );
+    assert_eq!(b1["retry_after"], 59);
+
+    clock.advance_ms(59_000);
+    let (s3, _, _) = send_reg(app, ip2, "overlap-tok-6", 146).await;
+    assert_eq!(s3, StatusCode::OK);
 }
