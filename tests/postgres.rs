@@ -7,7 +7,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
@@ -28,14 +28,14 @@ use pubky_dispatch_push_relay::crypto::{
 use pubky_dispatch_push_relay::http::{RateLimitBackends, RelayState, router};
 use pubky_dispatch_push_relay::push::noop::RecordingSender;
 use pubky_dispatch_push_relay::push::{InvalidTokenClass, PushOutcome};
-use pubky_dispatch_push_relay::rate_limit::{RATE_WINDOW_MS, RateLimitStore};
+use pubky_dispatch_push_relay::rate_limit::{RATE_WINDOW_MS, RateLimitError, RateLimitStore};
 use pubky_dispatch_push_relay::replay::{NONCE_TTL_MS, ReplayError, ReplayStore};
 use pubky_dispatch_push_relay::store::postgres::{
     PostgresRateLimitStore, PostgresReplayStore, PostgresStore,
 };
 use pubky_dispatch_push_relay::store::{
-    ApnsEnv, Platform, RegisterOutcome, Registration, RegistrationLimits, RegistrationStore,
-    StoreError,
+    ApnsEnv, BoxFuture, Platform, RegisterOutcome, Registration, RegistrationLimits,
+    RegistrationStore, StoreError,
 };
 use pubky_dispatch_push_relay::time::format_rfc3339;
 
@@ -495,55 +495,11 @@ async fn multi_replica_http_routers_share_state_and_tolerate_replica_clock_skew(
             .await
             .unwrap(),
         );
-        let limiters = RateLimitBackends {
-            hook_per_handle: Arc::new(
-                PostgresRateLimitStore::with_limits(
-                    pool.clone(),
-                    "hook",
-                    RATE_WINDOW_MS,
-                    settings.rate_limit_per_minute,
-                    settings.rate_limit_max_handles,
-                )
-                .await
-                .unwrap(),
-            ),
-            register_per_ip: Arc::new(
-                PostgresRateLimitStore::with_limits(
-                    pool.clone(),
-                    "register_ip",
-                    RATE_WINDOW_MS,
-                    settings.register_ip_rate_limit_per_minute,
-                    settings.rate_limit_max_handles,
-                )
-                .await
-                .unwrap(),
-            ),
-            register_per_key: Arc::new(
-                PostgresRateLimitStore::with_limits(
-                    pool.clone(),
-                    "register_key",
-                    RATE_WINDOW_MS,
-                    settings.register_key_rate_limit_per_minute,
-                    settings.rate_limit_max_handles,
-                )
-                .await
-                .unwrap(),
-            ),
-            register_global: Arc::new(
-                PostgresRateLimitStore::with_limits(
-                    pool,
-                    "register_global",
-                    RATE_WINDOW_MS,
-                    settings.register_rate_limit_per_minute,
-                    1,
-                )
-                .await
-                .unwrap(),
-            ),
-        };
+        let limiters = RateLimitBackends::postgres(pool, &settings).await.unwrap();
         let sender = Arc::new(RecordingSender::new());
         let state =
-            RelayState::with_backends(store, sender.clone(), clock, replay, limiters, settings);
+            RelayState::with_backends(store, sender.clone(), clock, replay, limiters, settings)
+                .unwrap();
         let app = router(state.clone());
         (state, app, sender)
     };
@@ -678,13 +634,10 @@ async fn postgres_versioned_migrations_are_recorded_idempotent_and_checksum_veri
     .fetch_all(&schema.pool)
     .await
     .unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].0, 1);
     assert_eq!(rows[0].1, "initial");
     assert_eq!(rows[0].2.len(), 64);
-    assert_eq!(rows[1].0, 2);
-    assert_eq!(rows[1].1, "replay_handle_hash");
-    assert_eq!(rows[1].2.len(), 64);
 
     // Second startup is idempotent.
     let _store2 = PostgresStore::from_pool(schema.pool.clone()).await.unwrap();
@@ -710,14 +663,14 @@ async fn postgres_rate_limit_buckets_are_bounded_and_global_limit_prevents_bucke
 
     // 1. Per-scope max_buckets cap prevents unbounded table growth in rate_limit_buckets.
     let bounded =
-        PostgresRateLimitStore::with_limits(schema.pool.clone(), "bounded_ip", 5_000, 5, 2)
+        PostgresRateLimitStore::with_limits(schema.pool.clone(), "bounded_key", 5_000, 5, 2)
             .await
             .unwrap();
-    assert_eq!(bounded.check_and_record("ip-1", 0).await.unwrap(), Ok(()));
-    assert_eq!(bounded.check_and_record("ip-2", 0).await.unwrap(), Ok(()));
-    assert!(bounded.check_and_record("ip-3", 0).await.unwrap().is_err());
+    assert_eq!(bounded.check_and_record("key-1", 0).await.unwrap(), Ok(()));
+    assert_eq!(bounded.check_and_record("key-2", 0).await.unwrap(), Ok(()));
+    assert!(bounded.check_and_record("key-3", 0).await.unwrap().is_err());
     let bounded_rows: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM rate_limit_buckets WHERE scope = 'bounded_ip'")
+        sqlx::query_scalar("SELECT COUNT(*) FROM rate_limit_buckets WHERE scope = 'bounded_key'")
             .fetch_one(&schema.pool)
             .await
             .unwrap();
@@ -726,12 +679,38 @@ async fn postgres_rate_limit_buckets_are_bounded_and_global_limit_prevents_bucke
         "rate_limit_buckets must not exceed max_buckets"
     );
 
-    // 2. On /v1/register, once global limit is saturated, fresh IPs and keys return 429
-    //    WITHOUT creating new rows in rate_limit_buckets.
+    // 2. Per-IP registration buckets are forbidden in PostgreSQL at both the Rust and SQL layers.
+    assert!(
+        PostgresRateLimitStore::with_limits(
+            schema.pool.clone(),
+            "register_ip",
+            RATE_WINDOW_MS,
+            10,
+            100,
+        )
+        .await
+        .is_err(),
+        "PostgresRateLimitStore must refuse the register_ip scope"
+    );
+    let raw_insert = sqlx::query(
+        "INSERT INTO rate_limit_buckets (scope, bucket_key, timestamps, expires_at_ms) \
+         VALUES ('register_ip', 'fake-hash', ARRAY[1000]::BIGINT[], 61000)",
+    )
+    .execute(&schema.pool)
+    .await;
+    assert!(
+        raw_insert.is_err(),
+        "CHECK constraint must block register_ip rows in rate_limit_buckets"
+    );
+
+    // 3. On /v1/register, per-IP throttling stays strictly in memory (zero register_ip rows
+    //    in Postgres), and once global limit is saturated, fresh keys return 429 WITHOUT
+    //    creating new rows in rate_limit_buckets.
     let mut settings = RelaySettings::new(TEST_ORIGIN).unwrap();
     settings.register_rate_limit_per_minute = 2;
     settings.register_ip_rate_limit_per_minute = 10;
     settings.register_key_rate_limit_per_minute = 10;
+    settings.rate_limit_max_handles = 100;
     let store = Arc::new(PostgresStore::from_pool(schema.pool.clone()).await.unwrap());
     let replay: Arc<dyn ReplayStore> = Arc::new(
         PostgresReplayStore::with_limits(
@@ -743,60 +722,20 @@ async fn postgres_rate_limit_buckets_are_bounded_and_global_limit_prevents_bucke
         .await
         .unwrap(),
     );
-    let limiters = RateLimitBackends {
-        hook_per_handle: Arc::new(
-            PostgresRateLimitStore::with_limits(
-                schema.pool.clone(),
-                "hook",
-                RATE_WINDOW_MS,
-                settings.rate_limit_per_minute,
-                100,
-            )
-            .await
-            .unwrap(),
-        ),
-        register_per_ip: Arc::new(
-            PostgresRateLimitStore::with_limits(
-                schema.pool.clone(),
-                "register_ip",
-                RATE_WINDOW_MS,
-                settings.register_ip_rate_limit_per_minute,
-                100,
-            )
-            .await
-            .unwrap(),
-        ),
-        register_per_key: Arc::new(
-            PostgresRateLimitStore::with_limits(
-                schema.pool.clone(),
-                "register_key",
-                RATE_WINDOW_MS,
-                settings.register_key_rate_limit_per_minute,
-                100,
-            )
-            .await
-            .unwrap(),
-        ),
-        register_global: Arc::new(
-            PostgresRateLimitStore::with_limits(
-                schema.pool.clone(),
-                "register_global",
-                RATE_WINDOW_MS,
-                settings.register_rate_limit_per_minute,
-                1,
-            )
-            .await
-            .unwrap(),
-        ),
-    };
-    let app = router(RelayState::with_backends(
-        store,
-        Arc::new(RecordingSender::new()),
-        Arc::new(FixedClock::new(SystemClock.now_ms())),
-        replay,
-        limiters,
-        settings,
-    ));
+    let limiters = RateLimitBackends::postgres(schema.pool.clone(), &settings)
+        .await
+        .unwrap();
+    let app = router(
+        RelayState::with_backends(
+            store,
+            Arc::new(RecordingSender::new()),
+            Arc::new(FixedClock::new(SystemClock.now_ms())),
+            replay,
+            limiters,
+            settings,
+        )
+        .unwrap(),
+    );
 
     for i in 1u8..=2u8 {
         let (s, _, _) = register_device_from(
@@ -809,13 +748,22 @@ async fn postgres_rate_limit_buckets_are_bounded_and_global_limit_prevents_bucke
         assert_eq!(s, StatusCode::OK);
     }
 
-    let buckets_at_cap: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM rate_limit_buckets WHERE scope IN ('register_ip', 'register_key')",
-    )
-    .fetch_one(&schema.pool)
-    .await
-    .unwrap();
-    assert_eq!(buckets_at_cap, 4);
+    let ip_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM rate_limit_buckets WHERE scope = 'register_ip'")
+            .fetch_one(&schema.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        ip_rows, 0,
+        "per-IP rate limit buckets must never be written to PostgreSQL"
+    );
+
+    let buckets_at_cap: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM rate_limit_buckets WHERE scope = 'register_key'")
+            .fetch_one(&schema.pool)
+            .await
+            .unwrap();
+    assert_eq!(buckets_at_cap, 2);
 
     for i in 3u8..8u8 {
         let (s, _, b) = register_device_from(
@@ -837,7 +785,75 @@ async fn postgres_rate_limit_buckets_are_bounded_and_global_limit_prevents_bucke
     .unwrap();
     assert_eq!(
         buckets_after, buckets_at_cap,
-        "global limit must reject before inserting per-IP or per-key rows"
+        "global limit must reject before inserting per-key rows and never insert register_ip rows"
+    );
+
+    // 4. Per-IP registration rate limiting still enforces 429 in memory under PostgreSQL mode
+    //    without writing any register_ip rows to PostgreSQL.
+    let mut ip_settings = RelaySettings::new(TEST_ORIGIN).unwrap();
+    ip_settings.register_rate_limit_per_minute = 20;
+    ip_settings.register_ip_rate_limit_per_minute = 2;
+    ip_settings.register_key_rate_limit_per_minute = 20;
+    ip_settings.rate_limit_max_handles = 100;
+    let ip_store = Arc::new(PostgresStore::from_pool(schema.pool.clone()).await.unwrap());
+    let ip_replay: Arc<dyn ReplayStore> = Arc::new(
+        PostgresReplayStore::with_limits(
+            schema.pool.clone(),
+            NONCE_TTL_MS,
+            ip_settings.nonce_cache_max_entries,
+            ip_settings.max_nonces_per_handle,
+        )
+        .await
+        .unwrap(),
+    );
+    let ip_limiters = RateLimitBackends::postgres(schema.pool.clone(), &ip_settings)
+        .await
+        .unwrap();
+    let ip_app = router(
+        RelayState::with_backends(
+            ip_store,
+            Arc::new(RecordingSender::new()),
+            Arc::new(FixedClock::new(SystemClock.now_ms())),
+            ip_replay,
+            ip_limiters,
+            ip_settings,
+        )
+        .unwrap(),
+    );
+    let same_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99));
+    for i in 10u8..=11u8 {
+        let (s, _, _) = register_device_from(
+            &ip_app,
+            same_ip,
+            &format!("pg-ip-tok-{i}"),
+            &SigningKey::from_bytes(&[i; 32]),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+    }
+    let (s, _, b) = register_device_from(
+        &ip_app,
+        same_ip,
+        "pg-ip-tok-12",
+        &SigningKey::from_bytes(&[12u8; 32]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(b["code"], "rate_limited");
+    assert!(
+        b["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("client address")),
+        "expected per-IP rate-limit message, got: {b}"
+    );
+    let ip_rows_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM rate_limit_buckets WHERE scope = 'register_ip'")
+            .fetch_one(&schema.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        ip_rows_after, 0,
+        "in-memory per-IP rate limiting must never write register_ip rows to PostgreSQL"
     );
 
     schema.teardown().await;
@@ -953,14 +969,17 @@ async fn postgres_clock_timestamp_expiry_concurrent_prune_race_and_nul_handle() 
             .await
             .unwrap(),
     );
-    let app = router(RelayState::with_backends(
-        store,
-        Arc::new(RecordingSender::new()),
-        Arc::new(FixedClock::new(SystemClock.now_ms())),
-        replay,
-        RelayState::in_memory_limiters(&settings),
-        settings,
-    ));
+    let app = router(
+        RelayState::with_backends(
+            store,
+            Arc::new(RecordingSender::new()),
+            Arc::new(FixedClock::new(SystemClock.now_ms())),
+            replay,
+            RelayState::in_memory_limiters(&settings),
+            settings,
+        )
+        .unwrap(),
+    );
     let nul_body = format!(
         r#"{{"v":1,"handle":"bad\u0000handle","ts":"{}","nonce":"{}"}}"#,
         format_rfc3339(SystemClock.now_ms()),
@@ -978,6 +997,221 @@ async fn postgres_clock_timestamp_expiry_concurrent_prune_race_and_nul_handle() 
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert_eq!(b["code"], "not_found");
+
+    schema.teardown().await;
+}
+
+type PauseGate = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+struct PausedPeekLimiter {
+    inner: Arc<dyn RateLimitStore>,
+    next_pause: Mutex<Option<PauseGate>>,
+}
+
+impl PausedPeekLimiter {
+    fn new(inner: Arc<dyn RateLimitStore>) -> Self {
+        Self {
+            inner,
+            next_pause: Mutex::new(None),
+        }
+    }
+
+    fn arm_next_peek(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.next_pause.lock().unwrap() = Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+}
+
+impl RateLimitStore for PausedPeekLimiter {
+    fn is_limited<'a>(
+        &'a self,
+        key: &'a str,
+        now_ms: u64,
+    ) -> BoxFuture<'a, Result<Option<u64>, RateLimitError>> {
+        Box::pin(async move {
+            let gate = self.next_pause.lock().unwrap().take();
+            let result = self.inner.is_limited(key, now_ms).await;
+            if let Some((entered_tx, release_rx)) = gate {
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+            }
+            result
+        })
+    }
+
+    fn check_and_record<'a>(
+        &'a self,
+        key: &'a str,
+        now_ms: u64,
+    ) -> BoxFuture<'a, Result<Result<(), u64>, RateLimitError>> {
+        self.inner.check_and_record(key, now_ms)
+    }
+
+    fn remove_key<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), RateLimitError>> {
+        self.inner.remove_key(key)
+    }
+
+    fn prune_expired<'a>(&'a self, now_ms: u64) -> BoxFuture<'a, Result<usize, RateLimitError>> {
+        self.inner.prune_expired(now_ms)
+    }
+}
+
+#[tokio::test]
+async fn postgres_overlapping_registrations_report_accurate_ip_retry_after() {
+    let Some(schema) = TestSchema::setup().await else {
+        return;
+    };
+
+    let mut settings = RelaySettings::new(TEST_ORIGIN).unwrap();
+    settings.register_ip_rate_limit_per_minute = 1;
+    settings.register_key_rate_limit_per_minute = 20;
+    settings.register_rate_limit_per_minute = 20;
+
+    let store = Arc::new(PostgresStore::from_pool(schema.pool.clone()).await.unwrap());
+    let replay: Arc<dyn ReplayStore> = Arc::new(
+        PostgresReplayStore::with_limits(
+            schema.pool.clone(),
+            NONCE_TTL_MS,
+            settings.nonce_cache_max_entries,
+            settings.max_nonces_per_handle,
+        )
+        .await
+        .unwrap(),
+    );
+    let mut limiters = RateLimitBackends::postgres(schema.pool.clone(), &settings)
+        .await
+        .unwrap();
+    let paused_global = Arc::new(PausedPeekLimiter::new(limiters.register_global));
+    limiters.register_global = paused_global.clone();
+
+    let clock = Arc::new(FixedClock::new(SystemClock.now_ms()));
+    let app = router(
+        RelayState::with_backends(
+            store,
+            Arc::new(RecordingSender::new()),
+            clock.clone(),
+            replay,
+            limiters,
+            settings,
+        )
+        .unwrap(),
+    );
+
+    // Pause the first request at the global PostgreSQL lookup, advance FixedClock by 2s,
+    // let a second registration from the same IP finish, then release the first request.
+    let same_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 120));
+    let (entered_rx, release_tx) = paused_global.arm_next_peek();
+    let app_for_first = app.clone();
+    let first = tokio::spawn(async move {
+        register_device_from(
+            &app_for_first,
+            same_ip,
+            "pg-overlap-tok-1",
+            &SigningKey::from_bytes(&[81u8; 32]),
+        )
+        .await
+    });
+    entered_rx.await.unwrap();
+
+    clock.advance_ms(2_000);
+    let (s2, _, _) = register_device_from(
+        &app,
+        same_ip,
+        "pg-overlap-tok-2",
+        &SigningKey::from_bytes(&[82u8; 32]),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK);
+
+    release_tx.send(()).unwrap();
+    let (s1, h1, b1) = first.await.unwrap();
+    assert_eq!(s1, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        h1.get("retry-after").and_then(|v| v.to_str().ok()),
+        Some("60")
+    );
+    assert_eq!(b1["retry_after"], 60);
+    assert_eq!(b1["code"], "rate_limited");
+    assert!(
+        b1["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("client address")),
+        "expected per-IP rate-limit message, got: {b1}"
+    );
+
+    // Retrying after 60s succeeds, and PostgreSQL still holds zero register_ip buckets.
+    clock.advance_ms(60_000);
+    let (s3, _, _) = register_device_from(
+        &app,
+        same_ip,
+        "pg-overlap-tok-3",
+        &SigningKey::from_bytes(&[83u8; 32]),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK);
+
+    // Advance 1s more after a second request before unblocking the first to confirm the
+    // IP check samples fresh monotonic time (59s rather than 60s).
+    let other_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 121));
+    let (entered_rx, release_tx) = paused_global.arm_next_peek();
+    let app_for_first = app.clone();
+    let first = tokio::spawn(async move {
+        register_device_from(
+            &app_for_first,
+            other_ip,
+            "pg-overlap-tok-4",
+            &SigningKey::from_bytes(&[84u8; 32]),
+        )
+        .await
+    });
+    entered_rx.await.unwrap();
+
+    clock.advance_ms(2_000);
+    let (s2, _, _) = register_device_from(
+        &app,
+        other_ip,
+        "pg-overlap-tok-5",
+        &SigningKey::from_bytes(&[85u8; 32]),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK);
+
+    clock.advance_ms(1_000);
+    release_tx.send(()).unwrap();
+    let (s1, h1, b1) = first.await.unwrap();
+    assert_eq!(s1, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        h1.get("retry-after").and_then(|v| v.to_str().ok()),
+        Some("59")
+    );
+    assert_eq!(b1["retry_after"], 59);
+
+    clock.advance_ms(59_000);
+    let (s3, _, _) = register_device_from(
+        &app,
+        other_ip,
+        "pg-overlap-tok-6",
+        &SigningKey::from_bytes(&[86u8; 32]),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK);
+
+    let ip_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM rate_limit_buckets WHERE scope = 'register_ip'")
+            .fetch_one(&schema.pool)
+            .await
+            .unwrap();
+    assert_eq!(ip_rows, 0);
 
     schema.teardown().await;
 }

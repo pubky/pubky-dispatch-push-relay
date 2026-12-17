@@ -12,6 +12,7 @@
 //!   sliding-window rate limiting using PostgreSQL's `clock_timestamp()`.
 
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ring::digest::{SHA256, digest};
@@ -22,8 +23,10 @@ use super::{
     ApnsEnv, BoxFuture, Platform, RegisterOutcome, Registration, RegistrationLimits,
     RegistrationStore, StoreError,
 };
+use crate::config::RelaySettings;
+use crate::http::RateLimitBackends;
 use crate::rate_limit::{
-    DEFAULT_MAX_TRACKED_HANDLES, RATE_WINDOW_MS, RateLimitError, RateLimitStore,
+    DEFAULT_MAX_TRACKED_HANDLES, RATE_WINDOW_MS, RateLimitError, RateLimitStore, RateLimiter,
 };
 use crate::replay::{
     DEFAULT_MAX_NONCES_PER_HANDLE, NONCE_TTL_MS, ReplayError, ReplayStore, handle_replay_hash,
@@ -51,18 +54,11 @@ struct SqlMigration {
     sql: &'static str,
 }
 
-const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
-    SqlMigration {
-        version: 1,
-        description: "initial",
-        sql: include_str!("../../migrations/postgres/0001_initial.sql"),
-    },
-    SqlMigration {
-        version: 2,
-        description: "replay_handle_hash",
-        sql: include_str!("../../migrations/postgres/0002_replay_handle_hash.sql"),
-    },
-];
+const POSTGRES_MIGRATIONS: &[SqlMigration] = &[SqlMigration {
+    version: 1,
+    description: "initial",
+    sql: include_str!("../../migrations/postgres/0001_initial.sql"),
+}];
 
 const PG_SCHEMA_MIGRATIONS_TABLE_SQL: &str = r"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -830,9 +826,13 @@ impl PostgresRateLimitStore {
     /// Initializes the durable `rate_limit_buckets` table with explicit window, limit, and
     /// maximum live bucket count per scope.
     ///
+    /// Per-IP registration rate limiting (`register_ip`) is rejected so client IP hashes
+    /// never persist to PostgreSQL tables or WAL; use [`RateLimiter`] in memory instead.
+    ///
     /// # Errors
     ///
-    /// Returns [`RateLimitError::Backend`] if schema initialization fails.
+    /// Returns [`RateLimitError::Backend`] if `scope` is `"register_ip"` or schema
+    /// initialization fails.
     pub async fn with_limits(
         pool: PgPool,
         scope: impl Into<String>,
@@ -840,15 +840,70 @@ impl PostgresRateLimitStore {
         max_per_window: u32,
         max_buckets: usize,
     ) -> Result<Self, RateLimitError> {
+        let scope = scope.into();
+        if scope == "register_ip" {
+            return Err(RateLimitError::Backend(
+                "register_ip rate limiting must remain in memory and never persist to PostgreSQL"
+                    .to_owned(),
+            ));
+        }
         apply_postgres_migrations(&pool).await.map_err(|e| {
             RateLimitError::Backend(format!("failed to apply postgres migrations: {e}"))
         })?;
         Ok(Self {
             pool,
-            scope: scope.into(),
+            scope,
             window_ms: window_ms.max(1),
             max_per_window: usize::try_from(max_per_window).unwrap_or(usize::MAX),
             max_buckets: max_buckets.max(1),
+        })
+    }
+}
+
+impl RateLimitBackends {
+    /// Creates PostgreSQL-backed rate limiters for shared scopes (`hook`, `register_key`,
+    /// `register_global`) while keeping per-IP registration throttling (`register_per_ip`)
+    /// strictly in memory so client IP hashes never enter PostgreSQL tables or WAL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RateLimitError::Backend`] if schema initialization fails.
+    pub async fn postgres(pool: PgPool, settings: &RelaySettings) -> Result<Self, RateLimitError> {
+        Ok(Self {
+            hook_per_handle: Arc::new(
+                PostgresRateLimitStore::with_limits(
+                    pool.clone(),
+                    "hook",
+                    RATE_WINDOW_MS,
+                    settings.rate_limit_per_minute,
+                    settings.rate_limit_max_handles,
+                )
+                .await?,
+            ),
+            register_per_ip: Arc::new(RateLimiter::new(
+                settings.register_ip_rate_limit_per_minute,
+                settings.rate_limit_max_handles,
+            )),
+            register_per_key: Arc::new(
+                PostgresRateLimitStore::with_limits(
+                    pool.clone(),
+                    "register_key",
+                    RATE_WINDOW_MS,
+                    settings.register_key_rate_limit_per_minute,
+                    settings.rate_limit_max_handles,
+                )
+                .await?,
+            ),
+            register_global: Arc::new(
+                PostgresRateLimitStore::with_limits(
+                    pool,
+                    "register_global",
+                    RATE_WINDOW_MS,
+                    settings.register_rate_limit_per_minute,
+                    1,
+                )
+                .await?,
+            ),
         })
     }
 }

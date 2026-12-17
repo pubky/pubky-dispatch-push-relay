@@ -234,7 +234,8 @@ async fn apns_defaults_to_visible_alert_caches_jwt_and_classifies_every_response
         push,
         clock.clone(),
         RelaySettings::new(RELAY_ORIGIN).unwrap(),
-    );
+    )
+    .unwrap();
     let app = router(state);
 
     let push_key = SigningKey::from_bytes(&[77u8; 32]);
@@ -426,14 +427,17 @@ async fn apns_defaults_to_visible_alert_caches_jwt_and_classifies_every_response
     bg_cfg.production_url = prod_url;
     bg_cfg.sandbox_url = sandbox_url;
     let bg_store = Arc::new(SqliteStore::in_memory().await.unwrap());
-    let bg_app = router(RelayState::new(
-        bg_store,
-        Arc::new(RouterPushSender::new().with_apns(Arc::new(
-            ApnsSender::with_clock(bg_cfg, clock.clone()).unwrap(),
-        ))),
-        clock,
-        RelaySettings::new(RELAY_ORIGIN).unwrap(),
-    ));
+    let bg_app = router(
+        RelayState::new(
+            bg_store,
+            Arc::new(RouterPushSender::new().with_apns(Arc::new(
+                ApnsSender::with_clock(bg_cfg, clock.clone()).unwrap(),
+            ))),
+            clock,
+            RelaySettings::new(RELAY_ORIGIN).unwrap(),
+        )
+        .unwrap(),
+    );
     let bg_handle = register_via_http(&bg_app, "apns", &"cc".repeat(32), &push_key, None).await;
     let (s, _) = send_hook_via_http(&bg_app, &push_key, &bg_handle, later_ms, [44; 16]).await;
     assert_eq!(s, StatusCode::OK);
@@ -566,7 +570,8 @@ async fn fcm_signs_with_ring_caches_token_coalesces_bursts_and_classifies_every_
         push,
         clock.clone(),
         RelaySettings::new(RELAY_ORIGIN).unwrap(),
-    );
+    )
+    .unwrap();
     let app = router(state);
 
     let push_key = SigningKey::from_bytes(&[88u8; 32]);
@@ -930,7 +935,8 @@ async fn apns_honors_retry_after_backoff_guards_concurrent_refresh_and_tracks_re
         Arc::new(RouterPushSender::new().with_apns(sender)),
         clock.clone(),
         RelaySettings::new(RELAY_ORIGIN).unwrap(),
-    );
+    )
+    .unwrap();
     let app = router(state.clone());
 
     let push_key = SigningKey::from_bytes(&[88u8; 32]);
@@ -1095,12 +1101,15 @@ async fn apns_honors_retry_after_backoff_guards_concurrent_refresh_and_tracks_re
     race_cfg.sandbox_url = url_b;
     let race_sender = Arc::new(ApnsSender::with_clock(race_cfg, race_clock.clone()).unwrap());
     let race_store = Arc::new(SqliteStore::in_memory().await.unwrap());
-    let race_app = router(RelayState::new(
-        race_store,
-        Arc::new(RouterPushSender::new().with_apns(race_sender)),
-        race_clock.clone(),
-        RelaySettings::new(RELAY_ORIGIN).unwrap(),
-    ));
+    let race_app = router(
+        RelayState::new(
+            race_store,
+            Arc::new(RouterPushSender::new().with_apns(race_sender)),
+            race_clock.clone(),
+            RelaySettings::new(RELAY_ORIGIN).unwrap(),
+        )
+        .unwrap(),
+    );
     let race_handle = register_via_http(&race_app, "apns", &"ee".repeat(32), &push_key, None).await;
 
     let app1 = race_app.clone();
@@ -1190,7 +1199,8 @@ async fn fcm_honors_retry_after_backoff_guards_concurrent_refresh_and_tracks_rea
         Arc::new(RouterPushSender::new().with_fcm(sender)),
         clock.clone(),
         RelaySettings::new(RELAY_ORIGIN).unwrap(),
-    );
+    )
+    .unwrap();
     let app = router(state.clone());
     let push_key = SigningKey::from_bytes(&[89u8; 32]);
     let handle = register_via_http(&app, "fcm", "fcm-backoff-token", &push_key, None).await;
@@ -1375,12 +1385,15 @@ async fn fcm_honors_retry_after_backoff_guards_concurrent_refresh_and_tracks_rea
     race_cfg.api_base_url = server_b;
     let race_sender = Arc::new(FcmSender::with_clock(race_cfg, race_clock.clone()).unwrap());
     let race_store = Arc::new(SqliteStore::in_memory().await.unwrap());
-    let race_app = router(RelayState::new(
-        race_store,
-        Arc::new(RouterPushSender::new().with_fcm(race_sender)),
-        race_clock,
-        RelaySettings::new(RELAY_ORIGIN).unwrap(),
-    ));
+    let race_app = router(
+        RelayState::new(
+            race_store,
+            Arc::new(RouterPushSender::new().with_fcm(race_sender)),
+            race_clock,
+            RelaySettings::new(RELAY_ORIGIN).unwrap(),
+        )
+        .unwrap(),
+    );
     let race_handle = register_via_http(&race_app, "fcm", "fcm-race-token", &push_key, None).await;
 
     let app1 = race_app.clone();
