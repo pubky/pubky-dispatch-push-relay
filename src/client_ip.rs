@@ -3,16 +3,19 @@
 //!
 //! Forwarded headers (`X-Forwarded-For` by default) are honoured ONLY when the TCP peer
 //! address belongs to a configured trusted proxy CIDR. Client addresses are never logged
-//! and are hashed before being stored in rate-limit buckets.
+//! or persisted to databases; in-memory rate-limit buckets use a per-boot random HMAC-SHA256
+//! key so IPv4 addresses are never stored as raw strings or unsalted hashes.
 
+use std::fmt;
 use std::net::{IpAddr, Ipv6Addr};
 use std::str::FromStr;
 
 use axum::http::{HeaderMap, HeaderName};
 use ipnet::IpNet;
-use ring::digest;
+use ring::hmac;
+use zeroize::Zeroizing;
 
-use crate::crypto::b64_encode;
+use crate::crypto::{CryptoError, b64_encode};
 
 /// Default forwarded header inspected when a request arrives from a trusted proxy.
 pub const DEFAULT_TRUSTED_PROXY_HEADER: &str = "x-forwarded-for";
@@ -135,29 +138,64 @@ fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-/// Converts a client IP into a privacy-preserving, deterministic rate-limit bucket key.
+/// Ephemeral keyed HMAC-SHA256 hasher for in-memory per-IP rate-limit buckets.
 ///
-/// IPv4 addresses (including IPv4-mapped IPv6 `::ffff:a.b.c.d`) are bucketed per `/32`;
-/// IPv6 addresses are bucketed per `/64` prefix so a single allocation cannot bypass limits
-/// by rotating interface identifiers. The canonical prefix is SHA-256 hashed so raw client
-/// IP addresses are not stored in rate-limit tables.
-#[must_use]
-pub fn ip_rate_limit_key(ip: IpAddr) -> String {
-    let mut ctx = digest::Context::new(&digest::SHA256);
-    ctx.update(IP_BUCKET_DOMAIN);
-    match canonicalize_ip(ip) {
-        IpAddr::V4(v4) => {
-            ctx.update(&[4]);
-            ctx.update(&v4.octets());
-        }
-        IpAddr::V6(v6) => {
-            ctx.update(&[6]);
-            let octets = v6.octets();
-            ctx.update(&octets[..8]);
+/// Each relay process generates a fresh 32-byte random key on startup so bucket keys
+/// cannot be precomputed or reversed across the IPv4 space.
+#[derive(Clone)]
+pub struct IpBucketHasher {
+    key: hmac::Key,
+}
+
+impl fmt::Debug for IpBucketHasher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("IpBucketHasher([redacted])")
+    }
+}
+
+impl IpBucketHasher {
+    /// Generates a new [`IpBucketHasher`] backed by 32 random bytes from the OS CSPRNG.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CryptoError::RngFailure`] if the OS CSPRNG fails.
+    pub fn generate() -> Result<Self, CryptoError> {
+        let mut secret = Zeroizing::new([0u8; 32]);
+        getrandom::fill(secret.as_mut()).map_err(|_| CryptoError::RngFailure)?;
+        Ok(Self::from_key(&secret))
+    }
+
+    /// Creates an [`IpBucketHasher`] from an explicit 32-byte key.
+    #[must_use]
+    pub fn from_key(secret: &[u8; 32]) -> Self {
+        Self {
+            key: hmac::Key::new(hmac::HMAC_SHA256, secret),
         }
     }
-    let hash = ctx.finish();
-    b64_encode(hash.as_ref())
+
+    /// Converts a client IP into a keyed, privacy-preserving rate-limit bucket key.
+    ///
+    /// IPv4 addresses (including IPv4-mapped IPv6 `::ffff:a.b.c.d`) are bucketed per `/32`;
+    /// IPv6 addresses are bucketed per `/64` prefix so a single allocation cannot bypass limits
+    /// by rotating interface identifiers.
+    #[must_use]
+    pub fn bucket_key(&self, ip: IpAddr) -> String {
+        let mut ctx = hmac::Context::with_key(&self.key);
+        ctx.update(IP_BUCKET_DOMAIN);
+        match canonicalize_ip(ip) {
+            IpAddr::V4(v4) => {
+                ctx.update(&[4]);
+                ctx.update(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                ctx.update(&[6]);
+                let octets = v6.octets();
+                ctx.update(&octets[..8]);
+            }
+        }
+        let tag = ctx.sign();
+        b64_encode(tag.as_ref())
+    }
 }
 
 fn canonicalize_ip(ip: IpAddr) -> IpAddr {
@@ -272,17 +310,35 @@ mod tests {
     }
 
     #[test]
-    fn buckets_ipv6_by_slash_64_and_hashes_addresses() {
+    fn buckets_ipv6_by_slash_64_and_uses_per_boot_hmac() {
+        let hasher = IpBucketHasher::generate().unwrap();
+        let other_boot = IpBucketHasher::generate().unwrap();
+
         let a = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0x1111, 0x2222, 0, 0, 0, 1));
         let b = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0x1111, 0x2222, 9, 9, 9, 9));
         let c = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0x1111, 0x2223, 0, 0, 0, 1));
 
-        assert_eq!(ip_rate_limit_key(a), ip_rate_limit_key(b));
-        assert_ne!(ip_rate_limit_key(a), ip_rate_limit_key(c));
+        assert_eq!(hasher.bucket_key(a), hasher.bucket_key(b));
+        assert_ne!(hasher.bucket_key(a), hasher.bucket_key(c));
+        assert_ne!(hasher.bucket_key(a), other_boot.bucket_key(a));
 
         let v4 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42));
         let mapped = IpAddr::V6(Ipv4Addr::new(203, 0, 113, 42).to_ipv6_mapped());
-        assert_eq!(ip_rate_limit_key(v4), ip_rate_limit_key(mapped));
-        assert!(!ip_rate_limit_key(v4).contains("203.0.113.42"));
+        assert_eq!(hasher.bucket_key(v4), hasher.bucket_key(mapped));
+        assert_ne!(hasher.bucket_key(v4), other_boot.bucket_key(v4));
+        assert!(!hasher.bucket_key(v4).contains("203.0.113.42"));
+
+        // Must never equal an unsalted SHA-256 of the IPv4 prefix.
+        let mut unsalted = ring::digest::Context::new(&ring::digest::SHA256);
+        unsalted.update(IP_BUCKET_DOMAIN);
+        unsalted.update(&[4]);
+        unsalted.update(&[203, 0, 113, 42]);
+        assert_ne!(
+            hasher.bucket_key(v4),
+            b64_encode(unsalted.finish().as_ref())
+        );
+
+        // Debug output must never leak key material.
+        assert_eq!(format!("{hasher:?}"), "IpBucketHasher([redacted])");
     }
 }

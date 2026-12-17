@@ -18,12 +18,9 @@ use pubky_dispatch_push_relay::push::apns::ApnsSender;
 use pubky_dispatch_push_relay::push::fcm::FcmSender;
 use pubky_dispatch_push_relay::push::noop::NoopSender;
 use pubky_dispatch_push_relay::push::{PushSender, RouterPushSender};
-use pubky_dispatch_push_relay::rate_limit::RATE_WINDOW_MS;
 use pubky_dispatch_push_relay::replay::{NONCE_TTL_MS, ReplayStore};
 use pubky_dispatch_push_relay::store::is_postgres_url;
-use pubky_dispatch_push_relay::store::postgres::{
-    PostgresRateLimitStore, PostgresReplayStore, PostgresStore,
-};
+use pubky_dispatch_push_relay::store::postgres::{PostgresReplayStore, PostgresStore};
 use pubky_dispatch_push_relay::store::sqlite::{SqliteReplayStore, SqliteStore};
 
 #[tokio::main]
@@ -89,52 +86,12 @@ async fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
             )
             .await?,
         );
-        let limiters = RateLimitBackends {
-            hook_per_handle: Arc::new(
-                PostgresRateLimitStore::with_limits(
-                    pool.clone(),
-                    "hook",
-                    RATE_WINDOW_MS,
-                    settings.rate_limit_per_minute,
-                    settings.rate_limit_max_handles,
-                )
-                .await?,
-            ),
-            register_per_ip: Arc::new(
-                PostgresRateLimitStore::with_limits(
-                    pool.clone(),
-                    "register_ip",
-                    RATE_WINDOW_MS,
-                    settings.register_ip_rate_limit_per_minute,
-                    settings.rate_limit_max_handles,
-                )
-                .await?,
-            ),
-            register_per_key: Arc::new(
-                PostgresRateLimitStore::with_limits(
-                    pool.clone(),
-                    "register_key",
-                    RATE_WINDOW_MS,
-                    settings.register_key_rate_limit_per_minute,
-                    settings.rate_limit_max_handles,
-                )
-                .await?,
-            ),
-            register_global: Arc::new(
-                PostgresRateLimitStore::with_limits(
-                    pool,
-                    "register_global",
-                    RATE_WINDOW_MS,
-                    settings.register_rate_limit_per_minute,
-                    1,
-                )
-                .await?,
-            ),
-        };
+        let limiters = RateLimitBackends::postgres(pool, &settings).await?;
         tracing::info!(
             storage = "postgres",
             replay = "postgres_durable",
             rate_limits = "postgres_durable",
+            ip_rate_limit = "in_memory_hmac",
             "initialized multi-replica PostgreSQL backend"
         );
         RelayState::with_backends(
@@ -144,7 +101,7 @@ async fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
             replay,
             limiters,
             settings.clone(),
-        )
+        )?
     } else {
         let sqlite_store = Arc::new(SqliteStore::open(database_url.as_str()).await?);
         let replay: Arc<dyn ReplayStore> = Arc::new(
@@ -161,6 +118,7 @@ async fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
             storage = "sqlite",
             replay = "sqlite_durable",
             rate_limits = "in_memory",
+            ip_rate_limit = "in_memory_hmac",
             "initialized single-instance SQLite backend"
         );
         RelayState::with_backends(
@@ -170,7 +128,7 @@ async fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
             replay,
             limiters,
             settings.clone(),
-        )
+        )?
     };
 
     let sweep_state = state.clone();

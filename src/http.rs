@@ -14,11 +14,12 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
-use crate::client_ip::ip_rate_limit_key;
+use crate::client_ip::IpBucketHasher;
 use crate::clock::Clock;
 use crate::config::RelaySettings;
 use crate::crypto::{
-    b64_decode_array, b64_encode, generate_handle, validate_public_key, verify_webhook_signature,
+    CryptoError, b64_decode_array, b64_encode, generate_handle, validate_public_key,
+    verify_webhook_signature,
 };
 use crate::error::ApiError;
 use crate::json::{check_strict_json, parse_strict_json};
@@ -51,6 +52,7 @@ pub struct RelayState {
     register_ip_limiter: Arc<dyn RateLimitStore>,
     register_key_limiter: Arc<dyn RateLimitStore>,
     register_global_limiter: Arc<dyn RateLimitStore>,
+    ip_hasher: IpBucketHasher,
     concurrency: Arc<Semaphore>,
     metrics: Arc<RelayMetrics>,
     settings: Arc<RelaySettings>,
@@ -82,13 +84,16 @@ impl RelayState {
     ///
     /// For durable SQLite deployments, construct a [`crate::store::sqlite::SqliteReplayStore`]
     /// and pass it via [`Self::with_backends`].
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CryptoError::RngFailure`] if generating the ephemeral per-boot IP HMAC key fails.
     pub fn new(
         store: Arc<dyn RegistrationStore>,
         push: Arc<dyn PushSender>,
         clock: Arc<dyn Clock>,
         settings: RelaySettings,
-    ) -> Self {
+    ) -> Result<Self, CryptoError> {
         let replay: Arc<dyn ReplayStore> = Arc::new(NonceCache::with_limits(
             NONCE_TTL_MS,
             settings.nonce_cache_max_entries,
@@ -120,7 +125,10 @@ impl RelayState {
 
     /// Creates a new [`RelayState`] with custom [`ReplayStore`] and [`RateLimitBackends`]
     /// implementations (SQLite durable replay or PostgreSQL multi-replica backends).
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CryptoError::RngFailure`] if generating the ephemeral per-boot IP HMAC key fails.
     pub fn with_backends(
         store: Arc<dyn RegistrationStore>,
         push: Arc<dyn PushSender>,
@@ -128,9 +136,10 @@ impl RelayState {
         replay: Arc<dyn ReplayStore>,
         limiters: RateLimitBackends,
         settings: RelaySettings,
-    ) -> Self {
+    ) -> Result<Self, CryptoError> {
+        let ip_hasher = IpBucketHasher::generate()?;
         let concurrency = Arc::new(Semaphore::new(settings.max_concurrent_requests.max(1)));
-        Self {
+        Ok(Self {
             store,
             push,
             clock,
@@ -139,10 +148,11 @@ impl RelayState {
             register_ip_limiter: limiters.register_per_ip,
             register_key_limiter: limiters.register_per_key,
             register_global_limiter: limiters.register_global,
+            ip_hasher,
             concurrency,
             metrics: Arc::new(RelayMetrics::new()),
             settings: Arc::new(settings),
-        }
+        })
     }
 
     /// Prunes expired entries from replay storage, rate limiters, and inactive registrations.
@@ -357,7 +367,7 @@ async fn handle_register(
     let mono_now_ms = state.clock.monotonic_ms();
 
     // 0. Check global registration rate limit (read-only) BEFORE creating any per-IP or
-    //    per-key bucket rows so distributed floods cannot grow rate_limit_buckets unboundedly.
+    //    per-key buckets so distributed floods cannot grow rate-limit state unboundedly.
     match state
         .register_global_limiter
         .is_limited("register", mono_now_ms)
@@ -393,7 +403,7 @@ async fn handle_register(
         &parts.headers,
         &state.settings.trusted_proxy_header,
     );
-    let ip_key = ip_rate_limit_key(client_ip);
+    let ip_key = state.ip_hasher.bucket_key(client_ip);
     match state
         .register_ip_limiter
         .check_and_record(&ip_key, mono_now_ms)

@@ -219,7 +219,7 @@ Per-IP rate limiting on `POST /v1/register` defaults to the direct TCP peer sock
 
 - When running behind a reverse proxy, set `TRUSTED_PROXIES` to the exact CIDR(s) or IP(s) of your proxy hop(s) (for example `TRUSTED_PROXIES=10.0.0.0/8,127.0.0.1/32`).
 - **Never** configure `TRUSTED_PROXIES=0.0.0.0/0` or `::/0`; doing so allows any client to spoof `X-Forwarded-For` and bypass per-IP rate limits.
-- When the TCP peer is trusted, the relay walks `TRUSTED_PROXY_HEADER` (default `x-forwarded-for`) **right-to-left**, discarding trusted proxy hops and selecting the rightmost untrusted client address. IPv6 clients are bucketed by `/64`, and all addresses are SHA-256 hashed before hitting rate-limit storage.
+- When the TCP peer is trusted, the relay walks `TRUSTED_PROXY_HEADER` (default `x-forwarded-for`) **right-to-left**, discarding trusted proxy hops and selecting the rightmost untrusted client address. IPv6 clients are bucketed by `/64`, hashed in memory with a per-boot random HMAC-SHA256 key, and never written to SQLite, PostgreSQL, or logs.
 - Pair application-level registration limits with edge/WAF rate limiting on `POST /v1/register`.
 
 ### 3. Verified Database TLS (PostgreSQL)
@@ -252,7 +252,8 @@ Deployments initialize a fresh database automatically on startup using the versi
 |---|---|---|
 | `registrations` (handles, caps, TTL) | Durable WAL SQLite (`STRICT`) | Shared WAL-logged PostgreSQL table (atomic `pg_advisory_xact_lock`) |
 | `webhook_nonces` (10-minute replay) | Durable WAL SQLite (`boot_id` + wall & monotonic expiry; survives restart; `503` when full) | Shared WAL-logged PostgreSQL table using DB `clock_timestamp()` (immune to replica clock skew/failover; `503` when full) |
-| Rate limits (hook + register IP/key/global) | Instance-local bounded in-memory sliding windows (fail-closed) | Shared WAL-logged PostgreSQL `rate_limit_buckets` using DB `clock_timestamp()` |
+| Rate limits (hook + register key/global) | Instance-local bounded in-memory sliding windows (fail-closed) | Shared WAL-logged PostgreSQL `rate_limit_buckets` using DB `clock_timestamp()` |
+| Rate limits (register per-IP) | Instance-local bounded in-memory sliding window with per-boot HMAC-SHA256 (never persisted) | Instance-local bounded in-memory sliding window with per-boot HMAC-SHA256 (never persisted to PostgreSQL or WAL) |
 | Provider JWT / OAuth2 token cache | Instance-local (with generation-guarded refresh) | Instance-local per replica (with generation-guarded refresh) |
 | Provider `Retry-After` backoff | Instance-local monotonic backoff | Instance-local per replica (each replica backs off on upstream server-wide `500`/`503`) |
 | Concurrency cap (`MAX_CONCURRENT_REQUESTS`) | Instance-local semaphore | Instance-local per replica |

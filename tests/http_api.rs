@@ -76,7 +76,8 @@ impl TestApp {
             replay.clone(),
             limiters,
             settings,
-        );
+        )
+        .unwrap();
         let router = router(state.clone());
         Self {
             state,
@@ -296,7 +297,8 @@ async fn health_endpoint_reports_ok_and_unhealthy() {
         Arc::new(RecordingSender::new()),
         Arc::new(FixedClock::new(BASE_TIME_MS)),
         RelaySettings::new(TEST_ORIGIN).unwrap(),
-    );
+    )
+    .unwrap();
     for path in ["/health", "/health/ready"] {
         let resp = router(failing_state.clone())
             .oneshot(
@@ -706,7 +708,8 @@ async fn replay_cache_refuses_new_webhooks_with_503_when_full_and_survives_sqlit
             replay,
             RelayState::in_memory_limiters(&settings),
             settings.clone(),
-        );
+        )
+        .unwrap();
         let app = router(state);
 
         let reg_body = json!({
@@ -814,7 +817,8 @@ async fn replay_cache_refuses_new_webhooks_with_503_when_full_and_survives_sqlit
         replay2,
         RelayState::in_memory_limiters(&settings),
         settings,
-    );
+    )
+    .unwrap();
     let app2 = router(state2);
 
     // Replaying nonce 1 after restart MUST still return 409!
@@ -1592,7 +1596,8 @@ async fn register_global_limit_blocks_before_creating_ip_or_key_buckets() {
         replay,
         limiters,
         settings,
-    );
+    )
+    .unwrap();
     let app = router(state);
 
     let send_reg = |ip_last: u8, seed: u8, token: &str| {
