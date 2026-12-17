@@ -634,16 +634,13 @@ async fn postgres_versioned_migrations_are_recorded_idempotent_and_checksum_veri
     .fetch_all(&schema.pool)
     .await
     .unwrap();
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].0, 1);
     assert_eq!(rows[0].1, "initial");
     assert_eq!(rows[0].2.len(), 64);
     assert_eq!(rows[1].0, 2);
     assert_eq!(rows[1].1, "replay_handle_hash");
     assert_eq!(rows[1].2.len(), 64);
-    assert_eq!(rows[2].0, 3);
-    assert_eq!(rows[2].1, "purge_register_ip_buckets");
-    assert_eq!(rows[2].2.len(), 64);
 
     // Second startup is idempotent.
     let _store2 = PostgresStore::from_pool(schema.pool.clone()).await.unwrap();
@@ -657,73 +654,6 @@ async fn postgres_versioned_migrations_are_recorded_idempotent_and_checksum_veri
         .await
         .unwrap_err();
     assert!(err.to_string().contains("checksum mismatch"));
-
-    schema.teardown().await;
-}
-
-#[tokio::test]
-async fn postgres_migration_3_purges_legacy_register_ip_rows_and_preserves_other_scopes() {
-    let Some(schema) = TestSchema::setup().await else {
-        return;
-    };
-
-    // Simulate a pre-upgrade database at migration 2 containing legacy register_ip rows.
-    let m1 = include_str!("../migrations/postgres/0001_initial.sql");
-    let m2 = include_str!("../migrations/postgres/0002_replay_handle_hash.sql");
-    sqlx::raw_sql(m1).execute(&schema.pool).await.unwrap();
-    sqlx::raw_sql(m2).execute(&schema.pool).await.unwrap();
-    sqlx::query(
-        "CREATE TABLE schema_migrations ( \
-         version BIGINT PRIMARY KEY NOT NULL, \
-         description TEXT NOT NULL, \
-         checksum TEXT NOT NULL, \
-         applied_at_ms BIGINT NOT NULL)",
-    )
-    .execute(&schema.pool)
-    .await
-    .unwrap();
-    for (ver, desc, sql) in [(1i64, "initial", m1), (2i64, "replay_handle_hash", m2)] {
-        let sum = ring::digest::digest(&ring::digest::SHA256, sql.as_bytes());
-        let checksum = hex::encode(sum.as_ref());
-        sqlx::query(
-            "INSERT INTO schema_migrations (version, description, checksum, applied_at_ms) \
-             VALUES ($1, $2, $3, 1000)",
-        )
-        .bind(ver)
-        .bind(desc)
-        .bind(checksum)
-        .execute(&schema.pool)
-        .await
-        .unwrap();
-    }
-    sqlx::query(
-        "INSERT INTO rate_limit_buckets (scope, bucket_key, timestamps, expires_at_ms) \
-         VALUES \
-           ('register_ip', 'legacy-unsalted-hash', ARRAY[1000]::BIGINT[], 61000), \
-           ('register_key', 'push-key-bucket', ARRAY[1000]::BIGINT[], 61000)",
-    )
-    .execute(&schema.pool)
-    .await
-    .unwrap();
-
-    // Upgrading runs migration 3: deletes legacy register_ip rows and installs CHECK constraint.
-    let _store = PostgresStore::from_pool(schema.pool.clone()).await.unwrap();
-
-    let ip_rows: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM rate_limit_buckets WHERE scope = 'register_ip'")
-            .fetch_one(&schema.pool)
-            .await
-            .unwrap();
-    let key_rows: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM rate_limit_buckets WHERE scope = 'register_key'")
-            .fetch_one(&schema.pool)
-            .await
-            .unwrap();
-    assert_eq!(ip_rows, 0, "migration 3 must purge legacy register_ip rows");
-    assert_eq!(
-        key_rows, 1,
-        "migration 3 must preserve non-IP rate-limit buckets"
-    );
 
     schema.teardown().await;
 }

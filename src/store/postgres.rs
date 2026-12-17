@@ -65,11 +65,6 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         description: "replay_handle_hash",
         sql: include_str!("../../migrations/postgres/0002_replay_handle_hash.sql"),
     },
-    SqlMigration {
-        version: 3,
-        description: "purge_register_ip_buckets",
-        sql: include_str!("../../migrations/postgres/0003_purge_register_ip_buckets.sql"),
-    },
 ];
 
 const PG_SCHEMA_MIGRATIONS_TABLE_SQL: &str = r"

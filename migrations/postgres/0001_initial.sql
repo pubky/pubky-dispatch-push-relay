@@ -26,8 +26,10 @@ CREATE INDEX IF NOT EXISTS idx_webhook_nonces_expires_at
     ON webhook_nonces (expires_at_ms);
 
 -- Durable WAL-logged sliding-window rate-limit buckets shared across replicas.
+-- Per-IP registration throttling runs strictly in memory with a per-boot HMAC key,
+-- so `register_ip` buckets are never persisted here.
 CREATE TABLE IF NOT EXISTS rate_limit_buckets (
-    scope         TEXT NOT NULL,
+    scope         TEXT NOT NULL CHECK (scope <> 'register_ip'),
     bucket_key    TEXT NOT NULL,
     timestamps    BIGINT[] NOT NULL,
     expires_at_ms BIGINT NOT NULL,
