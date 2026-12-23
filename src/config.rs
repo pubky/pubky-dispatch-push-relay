@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 use crate::client_ip::{DEFAULT_TRUSTED_PROXY_HEADER, TrustedProxies};
 use crate::crypto::{SIGNATURE_HEADER, SIGNING_LABEL, validate_relay_origin};
 use crate::push::apns::{ApnsConfig, ApnsPushMode};
-use crate::push::fcm::{FcmConfig, FcmServiceAccount};
+use crate::push::fcm::{FcmConfig, FcmServiceAccount, FcmTarget};
 use crate::push::{DEFAULT_PROVIDER_TIMEOUT_MS, MAX_PROVIDER_TIMEOUT_MS};
 use crate::rate_limit::{DEFAULT_MAX_TRACKED_HANDLES, DEFAULT_RATE_LIMIT_PER_MINUTE};
 use crate::replay::{DEFAULT_MAX_NONCE_ENTRIES, DEFAULT_MAX_NONCES_PER_HANDLE};
@@ -262,6 +262,25 @@ impl From<ApnsPushModeArg> for ApnsPushMode {
     }
 }
 
+/// FCM message field CLI/env value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum FcmTargetArg {
+    /// The app registers FCM registration tokens, sent in `token`.
+    #[default]
+    Token,
+    /// The app registers Firebase installation IDs, sent in `fid`.
+    Fid,
+}
+
+impl From<FcmTargetArg> for FcmTarget {
+    fn from(value: FcmTargetArg) -> Self {
+        match value {
+            FcmTargetArg::Token => Self::RegistrationToken,
+            FcmTargetArg::Fid => Self::InstallationId,
+        }
+    }
+}
+
 /// Command-line and environment configuration for the standalone push relay binary.
 ///
 /// Inline credential secrets (`APNS_KEY_PEM`, `FCM_SERVICE_ACCOUNT_JSON`) are read only
@@ -423,6 +442,11 @@ pub struct CliArgs {
     /// Path to Google Cloud service account JSON file (must not be group/world-accessible).
     #[arg(long, env = "FCM_SERVICE_ACCOUNT_PATH", hide_env_values = true)]
     pub fcm_service_account_path: Option<PathBuf>,
+
+    /// What the app registers for FCM: registration tokens (`token`) or Firebase
+    /// installation IDs (`fid`). It names the message field every FCM wake uses.
+    #[arg(long, env = "FCM_TARGET", value_enum, default_value_t = FcmTargetArg::Token)]
+    pub fcm_target: FcmTargetArg,
 }
 
 impl Drop for CliArgs {
@@ -469,6 +493,7 @@ impl std::fmt::Debug for CliArgs {
             .field("log_format", &self.log_format)
             .field("apns_configured", &self.has_any_apns_option())
             .field("fcm_configured", &self.has_any_fcm_option())
+            .field("fcm_target", &self.fcm_target)
             .finish()
     }
 }
@@ -628,6 +653,7 @@ impl CliArgs {
 
         let mut cfg = FcmConfig::new(service_account);
         cfg.timeout = Duration::from_millis(self.provider_timeout_ms);
+        cfg.target = self.fcm_target.into();
         Ok(Some(cfg))
     }
 
@@ -880,6 +906,39 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn fcm_target_is_token_unless_the_operator_says_fid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fcm.json");
+        std::fs::write(
+            &path,
+            r#"{"project_id":"p","client_email":"e@p","private_key":"unused here"}"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let load = |extra: &[&str]| {
+            let mut args = vec![
+                "relay",
+                "--relay-origin",
+                "https://push.example",
+                "--fcm-service-account-path",
+                path.to_str().unwrap(),
+            ];
+            args.extend_from_slice(extra);
+            CliArgs::try_parse_from(args).map(|cli| cli.load_fcm_config().unwrap().unwrap().target)
+        };
+        assert_eq!(load(&[]).unwrap(), FcmTarget::RegistrationToken);
+        assert_eq!(
+            load(&["--fcm-target", "fid"]).unwrap(),
+            FcmTarget::InstallationId
+        );
+        assert!(load(&["--fcm-target", "auto"]).is_err());
+    }
+
     #[test]
     fn refuses_group_or_world_accessible_credential_files() {
         use std::os::unix::fs::PermissionsExt as _;
