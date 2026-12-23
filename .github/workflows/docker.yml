@@ -1,0 +1,93 @@
+name: Publish container image
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish container image
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve commit SHA
+        id: commit
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+        with:
+          images: ghcr.io/pubky/pubky-dispatch-push-relay
+          flavor: |
+            latest=false
+          tags: |
+            type=raw,value=${{ steps.commit.outputs.sha }}
+            type=ref,event=tag
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+
+      - name: Build image for smoke test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          platforms: linux/amd64
+          tags: pubky-dispatch-push-relay:publish
+          labels: ${{ steps.meta.outputs.labels }}
+          push: false
+          load: true
+          cache-from: type=gha,scope=pubky-dispatch-push-relay-amd64
+          cache-to: type=gha,mode=max,scope=pubky-dispatch-push-relay-amd64
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          docker volume create relay-data
+          docker run -d --name relay \
+            --read-only --cap-drop ALL --security-opt no-new-privileges \
+            -p 127.0.0.1:8080:8080 \
+            -e RELAY_ORIGIN=https://push.example \
+            -e PUSH_BACKEND=noop \
+            --mount type=volume,source=relay-data,target=/var/lib/pubky-dispatch-push-relay \
+            pubky-dispatch-push-relay:publish
+          for i in $(seq 1 30); do curl -sf localhost:8080/health/ready && break; sleep 1; done
+          curl -sf localhost:8080/health/ready
+          docker stop relay
+
+      - name: Service logs
+        if: failure()
+        run: docker logs relay || true
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          platforms: linux/amd64
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          push: true
+          cache-from: type=gha,scope=pubky-dispatch-push-relay-amd64
