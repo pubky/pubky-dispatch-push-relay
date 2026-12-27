@@ -40,7 +40,7 @@ use pubky_dispatch_push_relay::push::RouterPushSender;
 use pubky_dispatch_push_relay::push::apns::{
     APNS_JWT_TTL_SECS, ApnsConfig, ApnsPushMode, ApnsSender,
 };
-use pubky_dispatch_push_relay::push::fcm::{FcmConfig, FcmSender, FcmServiceAccount};
+use pubky_dispatch_push_relay::push::fcm::{FcmConfig, FcmSender, FcmServiceAccount, FcmTarget};
 use pubky_dispatch_push_relay::store::sqlite::SqliteStore;
 use pubky_dispatch_push_relay::store::{ApnsEnv, RegistrationStore as _};
 use pubky_dispatch_push_relay::time::format_rfc3339;
@@ -799,7 +799,85 @@ async fn fcm_signs_with_ring_caches_token_coalesces_bursts_and_classifies_every_
     assert!(store.get(&handle2).await.unwrap().is_none());
 }
 
-type ScriptedHttpResp = (StatusCode, Option<String>, String);
+#[tokio::test]
+async fn fcm_sends_an_installation_id_in_fid_and_prunes_an_unregistered_one() {
+    let mock_state = MockFcmState {
+        token_requests: Arc::new(Mutex::new(Vec::new())),
+        token_counter: Arc::new(AtomicUsize::new(0)),
+        token_responses: Arc::new(Mutex::new(VecDeque::new())),
+        fcm_requests: Arc::new(Mutex::new(Vec::new())),
+        fcm_responses: Arc::new(Mutex::new(VecDeque::new())),
+    };
+    let base_url = spawn_mock_server(
+        Router::new()
+            .route("/oauth2/token", post(mock_oauth_handler))
+            .route(
+                "/v1/projects/{project}/messages:send",
+                post(mock_fcm_send_handler),
+            )
+            .with_state(mock_state.clone()),
+    )
+    .await;
+
+    let clock = Arc::new(FixedClock::new(NOW_MS));
+    let mut fcm_cfg = FcmConfig::new(FcmServiceAccount {
+        project_id: "demo-dispatch-proj".to_owned(),
+        client_email: "relay@demo-dispatch-proj.iam.gserviceaccount.com".to_owned(),
+        private_key: Zeroizing::new(TEST_RSA_2048_PEM.to_owned()),
+        token_uri: Some(format!("{base_url}/oauth2/token")),
+    });
+    fcm_cfg.api_base_url = base_url;
+    fcm_cfg.target = FcmTarget::InstallationId;
+
+    let fcm_sender = Arc::new(FcmSender::with_clock(fcm_cfg, clock.clone()).unwrap());
+    let state = RelayState::new(
+        Arc::new(SqliteStore::in_memory().await.unwrap()),
+        Arc::new(RouterPushSender::new().with_fcm(fcm_sender)),
+        clock.clone(),
+        RelaySettings::new(RELAY_ORIGIN).unwrap(),
+    )
+    .unwrap();
+    let app = router(state);
+
+    let push_key = SigningKey::from_bytes(&[89u8; 32]);
+    let installation_id = "cKx7Qm2vT0aWbY9dEfGhIj";
+    let handle = register_via_http(&app, "fcm", installation_id, &push_key, None).await;
+
+    let (status, body) = send_hook_via_http(&app, &push_key, &handle, NOW_MS, [40; 16]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["delivered"], true);
+    assert_eq!(
+        mock_state.fcm_requests.lock()[0].2,
+        json!({
+            "message": {
+                "fid": installation_id,
+                "data": { "type": "wake", "v": "1" },
+                "android": {
+                    "collapse_key": "pubky-dispatch-wake",
+                    "priority": "HIGH"
+                }
+            }
+        })
+    );
+
+    mock_state.fcm_responses.lock().push_back((
+        StatusCode::NOT_FOUND,
+        json!({
+            "error": {
+                "code": 404,
+                "status": "NOT_FOUND",
+                "details": [{
+                    "@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError",
+                    "errorCode": "UNREGISTERED"
+                }]
+            }
+        })
+        .to_string(),
+    ));
+    let (status, body) = send_hook_via_http(&app, &push_key, &handle, NOW_MS, [41; 16]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["pruned"], true);
+}
 
 #[derive(Clone)]
 struct BackoffMockState {
@@ -814,6 +892,8 @@ struct BackoffMockState {
     /// Optional clock bumped by the barrier leader once both gen-1 requests have arrived.
     bump_clock_on_leader: Option<(Arc<FixedClock>, u64)>,
 }
+
+type ScriptedHttpResp = (StatusCode, Option<String>, String);
 
 async fn backoff_mock_handler(
     State(state): State<BackoffMockState>,

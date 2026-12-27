@@ -43,6 +43,20 @@ const MIN_RSA_MODULUS_BITS: usize = 2048;
 /// Protobuf `@type` URL identifying typed Firebase Cloud Messaging v1 error details.
 const FCM_ERROR_DETAIL_TYPE: &str = "type.googleapis.com/google.firebase.fcm.v1.FcmError";
 
+/// Which HTTP v1 `Message` field carries a registration's `device_token`.
+///
+/// The value itself never decides: Google says to treat both kinds as opaque strings, so
+/// the operator says what the relay's app registers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FcmTarget {
+    /// `token`: an FCM registration token. Google deprecates the field, and accepts a
+    /// Firebase installation ID in it during a transition period.
+    #[default]
+    RegistrationToken,
+    /// `fid`: a Firebase installation ID. The field takes no registration token.
+    InstallationId,
+}
+
 /// Google service account credentials JSON structure.
 #[derive(Clone, Deserialize)]
 pub struct FcmServiceAccount {
@@ -84,6 +98,8 @@ pub struct FcmConfig {
     pub api_base_url: String,
     /// Upstream HTTP request timeout (defaults to 3.5 s, strictly below Dispatch's 5 s timeout).
     pub timeout: Duration,
+    /// Message field every registration's `device_token` is sent in.
+    pub target: FcmTarget,
 }
 
 impl FcmConfig {
@@ -95,6 +111,7 @@ impl FcmConfig {
             service_account,
             api_base_url: FCM_API_BASE_URL.to_owned(),
             timeout: Duration::from_millis(DEFAULT_PROVIDER_TIMEOUT_MS),
+            target: FcmTarget::default(),
         }
     }
 }
@@ -134,9 +151,18 @@ struct FcmSendRequest<'a> {
 
 #[derive(Serialize)]
 struct FcmMessage<'a> {
-    token: &'a str,
+    #[serde(flatten)]
+    recipient: FcmRecipient<'a>,
     data: FcmWakeData,
     android: FcmAndroidConfig,
+}
+
+#[derive(Serialize)]
+enum FcmRecipient<'a> {
+    #[serde(rename = "token")]
+    Token(&'a str),
+    #[serde(rename = "fid")]
+    Fid(&'a str),
 }
 
 #[derive(Serialize)]
@@ -182,6 +208,7 @@ pub struct FcmSender {
     client_email: String,
     token_uri: String,
     api_base_url: String,
+    target: FcmTarget,
     clock: Arc<dyn Clock>,
     token_cache: Mutex<Option<CachedAccessToken>>,
     next_token_gen: AtomicU64,
@@ -273,6 +300,7 @@ impl FcmSender {
             client_email: sa.client_email,
             token_uri,
             api_base_url: config.api_base_url.trim_end_matches('/').to_owned(),
+            target: config.target,
             clock,
             token_cache: Mutex::new(None),
             next_token_gen: AtomicU64::new(0),
@@ -436,7 +464,10 @@ impl FcmSender {
 
         let payload = FcmSendRequest {
             message: FcmMessage {
-                token: &registration.device_token,
+                recipient: match self.target {
+                    FcmTarget::RegistrationToken => FcmRecipient::Token(&registration.device_token),
+                    FcmTarget::InstallationId => FcmRecipient::Fid(&registration.device_token),
+                },
                 data: FcmWakeData {
                     kind: "wake",
                     v: "1",
