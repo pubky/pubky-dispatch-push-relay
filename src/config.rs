@@ -905,40 +905,29 @@ mod tests {
         assert!(debug.contains("postgres://<redacted>"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn fcm_target_is_token_unless_the_operator_says_fid() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fcm.json");
-        std::fs::write(
-            &path,
-            r#"{"project_id":"p","client_email":"e@p","private_key":"unused here"}"#,
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        let load = |extra: &[&str]| {
-            let mut args = vec![
-                "relay",
-                "--relay-origin",
-                "https://push.example",
-                "--fcm-service-account-path",
-                path.to_str().unwrap(),
-            ];
-            args.extend_from_slice(extra);
-            CliArgs::try_parse_from(args).map(|cli| cli.load_fcm_config().unwrap().unwrap().target)
+        let target = |args: &[&str]| {
+            CliArgs::command()
+                .mut_arg("fcm_target", |arg| arg.env(None::<&str>))
+                .try_get_matches_from(
+                    ["relay", "--relay-origin", "https://push.example"]
+                        .into_iter()
+                        .chain(args.iter().copied()),
+                )
+                .map(|matches| {
+                    FcmTarget::from(*matches.get_one::<FcmTargetArg>("fcm_target").unwrap())
+                })
         };
-        assert_eq!(load(&[]).unwrap(), FcmTarget::RegistrationToken);
+        assert_eq!(target(&[]).unwrap(), FcmTarget::RegistrationToken);
         assert_eq!(
-            load(&["--fcm-target", "fid"]).unwrap(),
+            target(&["--fcm-target", "fid"]).unwrap(),
             FcmTarget::InstallationId
         );
-        assert!(load(&["--fcm-target", "auto"]).is_err());
+        assert!(target(&["--fcm-target", "auto"]).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn refuses_group_or_world_accessible_credential_files() {
         use std::os::unix::fs::PermissionsExt as _;
