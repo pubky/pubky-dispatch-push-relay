@@ -325,14 +325,17 @@ impl ApnsSender {
         let auth_header = Zeroizing::new(format!("bearer {}", jwt.as_str()));
         let (push_type, priority, body) = self.wake_payload();
 
-        let response = self
-            .client
-            .post(&url)
+        let request = self.client.post(&url);
+        // A shared collapse identifier lets a later alert replace an unread one.
+        let request = match self.push_mode {
+            ApnsPushMode::Alert => request,
+            ApnsPushMode::Background => request.header("apns-collapse-id", "pubky-dispatch-wake"),
+        };
+        let response = request
             .header("authorization", auth_header.as_str())
             .header("apns-topic", &self.bundle_id)
             .header("apns-push-type", push_type)
             .header("apns-priority", priority)
-            .header("apns-collapse-id", "pubky-dispatch-wake")
             .header("content-type", "application/json")
             .body(body)
             .send()
