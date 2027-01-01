@@ -104,7 +104,7 @@ struct CapturedApnsReq {
     topic: String,
     push_type: String,
     priority: String,
-    collapse_id: String,
+    collapse_id: Option<HeaderValue>,
     body: Value,
 }
 
@@ -136,7 +136,7 @@ async fn mock_apns_handler(
         topic: header_str("apns-topic"),
         push_type: header_str("apns-push-type"),
         priority: header_str("apns-priority"),
-        collapse_id: header_str("apns-collapse-id"),
+        collapse_id: headers.get("apns-collapse-id").cloned(),
         body: parsed,
     });
 
@@ -267,7 +267,7 @@ async fn apns_defaults_to_visible_alert_caches_jwt_and_classifies_every_response
         assert_eq!(reqs[0].topic, "com.example.wallet");
         assert_eq!(reqs[0].push_type, "alert");
         assert_eq!(reqs[0].priority, "10");
-        assert_eq!(reqs[0].collapse_id, "pubky-dispatch-wake");
+        assert!(reqs.iter().all(|req| req.collapse_id.is_none()));
         assert_eq!(
             reqs[0].body,
             json!({
@@ -317,6 +317,7 @@ async fn apns_defaults_to_visible_alert_caches_jwt_and_classifies_every_response
     assert_eq!(s, StatusCode::OK);
     {
         let reqs = captured.lock();
+        assert!(reqs[2].collapse_id.is_none());
         assert_ne!(reqs[0].authorization, reqs[2].authorization);
         let jwt = reqs[2].authorization.strip_prefix("bearer ").unwrap();
         let (_, claims) = verify_es256_jwt(jwt, &verifying_key);
@@ -443,6 +444,7 @@ async fn apns_defaults_to_visible_alert_caches_jwt_and_classifies_every_response
     assert_eq!(s, StatusCode::OK);
     let last = captured.lock().last().unwrap().clone();
     assert_eq!(last.push_type, "background");
+    assert_eq!(last.collapse_id.unwrap(), "pubky-dispatch-wake");
     assert_eq!(last.priority, "5");
     assert_eq!(last.body, json!({"aps": {"content-available": 1}}));
 }
